@@ -2,3 +2,8 @@
 **/weights/**
 weights
 **/.ipynb_checkpoints/**
+*.mp4
+*.jpg
+*.txt
+*.sh
+*.pickle

@@ -169,6 +169,24 @@ def parse_args():
         default=False,
         help="Use fp8 quant weights"
     )
+    parser.add_argument(
+        "--enable_block_swap",
+        action='store_true',
+        default=False,
+        help="Use block swap"
+    )
+    parser.add_argument(
+        "--enable_chunking",
+        action='store_true',
+        default=False,
+        help="Use chunking"
+    )
+    parser.add_argument(
+        "--blocks_in_memory",
+        type=int,
+        default=4,
+        help="Num dit blocks in memory",
+    )
     args = parser.parse_args()
 
     if args.hf_token:
@@ -198,7 +216,7 @@ def get_generation_mode(config):
     return mode
 
 
-if __name__ == "__main__":
+def main():
     disable_warnings()
     args = parse_args()
     validate_args(args)
@@ -207,7 +225,6 @@ if __name__ == "__main__":
     device_map = {"dit": "cuda:0", "vae": "cuda:0",
                   "text_embedder": "cuda:0"}
     mode = get_generation_mode(args.config)
-
 
     if mode == "t2i" or mode == "i2i":
         pipe = get_image_pipeline(
@@ -229,6 +246,9 @@ if __name__ == "__main__":
             quantized_qwen=args.qwen_quantization,
             attention_engine=args.attention_engine,
             mode=mode,
+            blocks_in_memory=args.blocks_in_memory,
+            enable_block_swap=args.enable_block_swap,
+            enable_chunking=args.enable_chunking,
         )
         pipe = get_distributed_pipeline(pipe, args.tp_size, mode=mode)
 
@@ -334,3 +354,7 @@ if __name__ == "__main__":
                  seed=args.seed)
     print(f"TIME ELAPSED: {time.perf_counter() - start_time}")
     print(f"Peak memory allocated: {torch.cuda.max_memory_allocated() / (1024**3):.2f} GB")
+
+
+if __name__ == "__main__":
+    main()

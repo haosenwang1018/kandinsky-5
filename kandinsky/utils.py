@@ -50,6 +50,9 @@ def get_video_pipeline(
     text_token_padding: bool = False,
     attention_engine: str = "auto",
     mode: str = None,
+    enable_chunking: bool = False,
+    enable_block_swap: bool = False,
+    blocks_in_memory: int = 4,
 ):
     if not isinstance(device_map, dict):
         device_map = {"dit": device_map, "vae": device_map, "text_embedder": device_map}
@@ -114,6 +117,10 @@ def get_video_pipeline(
         conf = OmegaConf.load(conf_path)
 
     conf.model.dit_params.attention_engine = attention_engine
+    conf.model.dit_params.blocks_in_memory = blocks_in_memory
+    conf.model.dit_params.enable_block_swap = enable_block_swap
+    conf.model.dit_params.enable_chunking = enable_chunking
+
     conf.model.text_embedder.qwen.mode = mode
     text_embedder = get_text_embedder(conf.model.text_embedder, device='cpu',
         quantized_qwen=quantized_qwen, text_token_padding=text_token_padding)

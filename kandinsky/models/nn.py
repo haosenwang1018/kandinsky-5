@@ -151,11 +151,17 @@ class Modulation(nn.Module):
 
 
 class MultiheadSelfAttentionEnc(nn.Module):
-    def __init__(self, num_channels, head_dim, attention_engine="auto", text_token_padding=False):
+    def __init__(
+            self, num_channels, head_dim, 
+            attention_engine="auto", text_token_padding=False,
+            chunking=False,
+        ):
         super().__init__()
         assert num_channels % head_dim == 0
         self.num_heads = num_channels // head_dim
+
         self.num_chunks = 2
+        self.chunking = chunking
 
         self.to_query = nn.Linear(num_channels, num_channels, bias=True)
         self.to_key = nn.Linear(num_channels, num_channels, bias=True)
@@ -199,7 +205,8 @@ class MultiheadSelfAttentionEnc(nn.Module):
             _, L, _ = x.shape
             chunk_size = (L + self.num_chunks - 1) // self.num_chunks
             chunks = []
-            print(f'MultiheadSelfAttentionEnc: L: {L}, chunk_size: {chunk_size}')
+            #print(f'MultiheadSelfAttentionEnc: L: {L}, chunk_size: {chunk_size}')
+
             for i in range(0, L, chunk_size):
                 end_idx = min(i + chunk_size, L)
                 x_chunk = x[:, i:end_idx]
@@ -215,19 +222,27 @@ class MultiheadSelfAttentionEnc(nn.Module):
         return self.out_l(out)
     
     def forward(self, x, rope, attention_mask=None):
-        if x.shape[1] > 8192:
-            return self._forward_chunked(x, rope, attention_mask)
+        if self.chunking:
+            if x.shape[1] > 8192:
+                return self._forward_chunked(x, rope, attention_mask)
+            else:
+                return self._forward(x, rope, attention_mask)
+            
         else:
             return self._forward(x, rope, attention_mask)
-        #return self._forward(x, rope, attention_mask)
 
 
 class MultiheadSelfAttentionDec(nn.Module):
-    def __init__(self, num_channels, head_dim, attention_engine="auto"):
+    def __init__(
+            self, num_channels, head_dim, 
+            attention_engine="auto", chunking=False
+        ):
         super().__init__()
         assert num_channels % head_dim == 0
         self.num_heads = num_channels // head_dim
+
         self.num_chunks = 2
+        self.chunking = chunking
 
         self.to_query = nn.Linear(num_channels, num_channels, bias=True)
         self.to_key = nn.Linear(num_channels, num_channels, bias=True)
@@ -236,7 +251,6 @@ class MultiheadSelfAttentionDec(nn.Module):
         self.key_norm = nn.RMSNorm(head_dim)
 
         self.out_layer = nn.Linear(num_channels, num_channels, bias=True)
-
         self.attn_engine = SelfAttentionEngine(attention_engine)
 
     @torch.compile()
@@ -297,7 +311,8 @@ class MultiheadSelfAttentionDec(nn.Module):
             _, L, _ = x.shape
             chunk_size = (L + self.num_chunks - 1) // self.num_chunks
             chunks = []
-            print(f'MultiheadSelfAttentionDec: L: {L}, chunk_size: {chunk_size}')
+            #print(f'MultiheadSelfAttentionDec: L: {L}, chunk_size: {chunk_size}')
+            
             for i in range(0, L, chunk_size):
                 end_idx = min(i + chunk_size, L)
                 x_chunk = x[:, i:end_idx]
@@ -317,11 +332,14 @@ class MultiheadSelfAttentionDec(nn.Module):
         return self.out_l(out)
     
     def forward(self, x, rope, sparse_params=None):
-        if x.shape[1] > 8192:
-            return self._forward_chunked(x, rope, sparse_params)
+        if self.chunking:
+            if x.shape[1] > 8192:
+                return self._forward_chunked(x, rope, sparse_params)
+            else:
+                return self._forward(x, rope, sparse_params)
+            
         else:
             return self._forward(x, rope, sparse_params)
-        #return self._forward(x, rope, sparse_params)
 
 
 class MultiheadCrossAttention(nn.Module):
@@ -384,12 +402,14 @@ class MultiheadCrossAttention(nn.Module):
 
 
 class FeedForward(nn.Module):
-    def __init__(self, dim, ff_dim):
+    def __init__(self, dim, ff_dim, chunking=False):
         super().__init__()
         self.in_layer = nn.Linear(dim, ff_dim, bias=False)
         self.activation = nn.GELU()
         self.out_layer = nn.Linear(ff_dim, dim, bias=False)
+
         self.num_chunks = 4
+        self.chunking = chunking
 
     @torch.compile()
     def _forward(self, x):
@@ -400,7 +420,8 @@ class FeedForward(nn.Module):
         B, L, _ = x.shape
         chunk_size = (L + self.num_chunks - 1) // self.num_chunks
         output = torch.empty(B, L, self.out_layer.out_features, dtype=x.dtype, device=x.device)
-        print(f'FeedForward: L: {L}, chunk_size: {chunk_size}')
+        #print(f'FeedForward: L: {L}, chunk_size: {chunk_size}')
+
         for i in range(0, L, chunk_size):
             end_idx = min(i + chunk_size, L)
             def compute_chunk(x_chunk):
@@ -412,11 +433,14 @@ class FeedForward(nn.Module):
         return output
 
     def forward(self, x):
-        if x.shape[1] > 8192:
-            return self._forward_chunked(x)
+        if self.chunking:
+            if x.shape[1] > 8192:
+                return self._forward_chunked(x)
+            else:
+                return self._forward(x)
+            
         else:
             return self._forward(x)
-        #return self._forward(x)
 
 
 class OutLayer(nn.Module):
@@ -456,3 +480,4 @@ class OutLayer(nn.Module):
             .flatten(2, 3)
         )
         return x
+    

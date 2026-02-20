@@ -35,16 +35,12 @@ class TransformerEncoderBlock(nn.Module):
         shift, scale, gate = torch.chunk(self_attn_params, 3, dim=-1)
         out = apply_scale_shift_norm(self.self_attention_norm, x, scale, shift, text_cu_seqlens)
         out = self.self_attention(out, rope, attention_mask, text_cu_seqlens)
-        # torch.save(out, f'/home/jovyan/aigkargapoltseva/kandinsky-5/out/base/out_11_{name}.pt')
         x = apply_gate_sum(x, out, gate, text_cu_seqlens)
-        # torch.save(x, f'/home/jovyan/aigkargapoltseva/kandinsky-5/out/base/x_1.pt')
 
         shift, scale, gate = torch.chunk(ff_params, 3, dim=-1)
         out = apply_scale_shift_norm(self.feed_forward_norm, x, scale, shift, text_cu_seqlens)
-        # torch.save(out, f'/home/jovyan/aigkargapoltseva/kandinsky-5/out/base/out_2.pt')
         out = self.feed_forward(out)
         x = apply_gate_sum(x, out, gate, text_cu_seqlens)
-        # torch.save(x, f'/home/jovyan/aigkargapoltseva/kandinsky-5/out/base/x_2.pt')
         return x
 
 
@@ -197,8 +193,6 @@ class DiffusionTransformer3D(nn.Module):
             text_embed = text_transformer_block(
                 text_embed, time_embed, text_rope, attention_mask, text_cu_seqlens, name
             )
-            # return 0
-            #torch.save(text_embed, f'/home/jovyan/aigkargapoltseva/kandinsky-5/out/base/text_embed_{i}_{name}.pt')
 
         visual_embed, visual_shape, to_fractal, visual_rope = self.before_visual_transformer_blocks(
             visual_embed, visual_rope_pos, scale_factor, sparse_params)
@@ -213,7 +207,6 @@ class DiffusionTransformer3D(nn.Module):
                 visual_embed, text_embed, time_embed, visual_rope, sparse_params, 
                 attention_mask, visual_cu_seqlens, text_cu_seqlens,
             )
-            #torch.save(visual_embed, f'/home/jovyan/aigkargapoltseva/kandinsky-5/out/base/visual_embed_{i}_{name}.pt')
 
         x = self.after_blocks(
             visual_embed, visual_shape, to_fractal, text_embed, time_embed, duration_cu_seqlens
@@ -224,3 +217,4 @@ class DiffusionTransformer3D(nn.Module):
 def get_dit(conf, text_token_padding=False):
     dit = DiffusionTransformer3D(**conf, text_token_padding=text_token_padding)
     return dit
+

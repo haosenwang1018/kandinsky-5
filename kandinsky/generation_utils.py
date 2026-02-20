@@ -105,6 +105,7 @@ def get_velocity(
             scale_factor=conf.metrics.scale_factor,
             sparse_params=sparse_params,
             attention_mask=attention_mask,
+            name='cond',
         )
         if abs(guidance_weight - 1.0) > 1e-6:
             uncond_pred_velocity = dit(
@@ -117,10 +118,51 @@ def get_velocity(
                 scale_factor=conf.metrics.scale_factor,
                 sparse_params=sparse_params,
                 attention_mask=null_attention_mask,
+                name='uncond',
             )
             pred_velocity = uncond_pred_velocity + guidance_weight * (
                 pred_velocity - uncond_pred_velocity
             )
+    return pred_velocity
+
+
+@torch.no_grad()
+def get_velocity_batch(
+    dit,
+    x,
+    t,
+    text_embeds,
+    visual_rope_pos,
+    text_rope_pos,
+    text_cu_seqlens,
+    visual_cu_seqlens,
+    duration_cu_seqlens,
+    guidance_weight,
+    conf,
+    sparse_params=None,
+    attention_mask=None,
+    null_attention_mask=None,
+):
+    with torch._dynamo.utils.disable_cache_limit():
+
+        pred_velocity = dit(
+            x,
+            text_embeds["text_embeds"],
+            text_embeds["pooled_embed"],
+            t * 1000,
+            visual_rope_pos,
+            text_rope_pos,
+            text_cu_seqlens,
+            visual_cu_seqlens,
+            duration_cu_seqlens,
+            scale_factor=conf.metrics.scale_factor,
+            sparse_params=sparse_params,
+            attention_mask=attention_mask,
+        )
+
+        pred_velocity = pred_velocity[duration_cu_seqlens:, :, :, :] + guidance_weight * (
+            pred_velocity[:duration_cu_seqlens, :, :, :] - pred_velocity[duration_cu_seqlens:, :, :, :]
+        )
     return pred_velocity
 
 
@@ -135,6 +177,9 @@ def generate(
     visual_rope_pos,
     text_rope_pos,
     null_text_rope_pos,
+    text_cu_seqlens,
+    visual_cu_seqlens,
+    duration_cu_seqlens,
     guidance_weight,
     scheduler_scale,
     first_frames,
@@ -144,6 +189,7 @@ def generate(
     tp_mesh=None,
     attention_mask=None,
     null_attention_mask=None,
+    batch=False,
 ):
     sparse_params = get_sparse_params(conf, {"visual": img}, device)
     timesteps = torch.linspace(1, 0, num_steps + 1, device=device)
@@ -153,6 +199,20 @@ def generate(
         tp_rank = tp_mesh["tensor_parallel"].get_local_rank()
         tp_world_size = tp_mesh["tensor_parallel"].size()
         img = torch.chunk(img, tp_world_size, dim=1)[tp_rank]
+
+    # cond + uncond in one step
+    if batch:
+        text_embeds["text_embeds"] = torch.cat(
+            [text_embeds["text_embeds"], null_text_embeds["text_embeds"]], 
+            dim=1,
+        )
+        text_embeds["pooled_embed"] = torch.cat(
+            [text_embeds["pooled_embed"], null_text_embeds["pooled_embed"]], 
+            dim=0,            
+        )
+        text_rope_pos = torch.cat(
+            [text_rope_pos, null_text_rope_pos], dim=0
+        )
 
     for timestep, timestep_diff in tqdm(list(zip(timesteps[:-1], torch.diff(timesteps)))):
         time = timestep.unsqueeze(0)
@@ -166,23 +226,45 @@ def generate(
                 img[:1] = first_frames
                 visual_cond_mask[:1] = 1
             model_input = torch.cat([img, visual_cond, visual_cond_mask], dim=-1)
+
         else:
             model_input = img
-        pred_velocity = get_velocity(
-            model,
-            model_input,
-            time,
-            text_embeds,
-            null_text_embeds,
-            visual_rope_pos,
-            text_rope_pos,
-            null_text_rope_pos,
-            guidance_weight,
-            conf,
-            sparse_params=sparse_params,
-            attention_mask=attention_mask,
-            null_attention_mask=null_attention_mask,
-        )
+
+        if batch:
+            pred_velocity = get_velocity_batch(
+                model,
+                model_input,
+                time,
+                text_embeds,
+                visual_rope_pos,
+                text_rope_pos,
+                text_cu_seqlens,
+                visual_cu_seqlens,
+                duration_cu_seqlens,
+                guidance_weight,
+                conf,
+                sparse_params=sparse_params,
+                attention_mask=attention_mask,
+                null_attention_mask=null_attention_mask,
+            )
+
+        else:
+            pred_velocity = get_velocity(
+                model,
+                model_input,
+                time,
+                text_embeds,
+                null_text_embeds,
+                visual_rope_pos,
+                text_rope_pos,
+                null_text_rope_pos,
+                guidance_weight,
+                conf,
+                sparse_params=sparse_params,
+                attention_mask=attention_mask,
+                null_attention_mask=null_attention_mask,
+            )            
+
         img[..., :pred_velocity.shape[-1]] += timestep_diff * pred_velocity
         # NOTE: remove extra channels that can be added in Image Editing (I2I)
     return img[..., :pred_velocity.shape[-1]]
@@ -234,12 +316,13 @@ def generate_sample(
     progress=True,
     offload=False,
     tp_mesh=None,
+    batch=False,
 ):
     bs, duration, height, width, dim = shape
 
     g = torch.Generator(device="cuda")
     g.manual_seed(seed)
-    img = torch.randn(bs * duration, height, width, dim, device=device, generator=g, dtype=torch.bfloat16)
+    img = torch.randn(duration, height, width, dim, device=device, generator=g, dtype=torch.bfloat16)
 
     if duration == 1:
         type_of_content = "image"
@@ -260,14 +343,19 @@ def generate_sample(
     for key in bs_text_embed:
         bs_text_embed[key] = bs_text_embed[key].to(device=device)
         bs_null_text_embed[key] = bs_null_text_embed[key].to(device=device)
+
     text_cu_seqlens = text_cu_seqlens.to(device=device)[-1].item()
     null_text_cu_seqlens = null_text_cu_seqlens.to(device=device)[-1].item()
+    visual_cu_seqlens = duration * (shape[-3] // conf.model.dit_params.patch_size[1]) \
+         * (shape[-2] // conf.model.dit_params.patch_size[2])
+    duration_cu_seqlens = duration
 
     visual_rope_pos = [
         torch.arange(duration),
         torch.arange(shape[-3] // conf.model.dit_params.patch_size[1]),
         torch.arange(shape[-2] // conf.model.dit_params.patch_size[2]),
     ]
+
     text_rope_pos = torch.arange(text_cu_seqlens)
     null_text_rope_pos = torch.arange(null_text_cu_seqlens)
 
@@ -286,6 +374,9 @@ def generate_sample(
                 visual_rope_pos,
                 text_rope_pos,
                 null_text_rope_pos,
+                text_cu_seqlens,
+                visual_cu_seqlens, 
+                duration_cu_seqlens,
                 guidance_weight,
                 scheduler_scale,
                 None,
@@ -295,6 +386,7 @@ def generate_sample(
                 tp_mesh=tp_mesh,
                 attention_mask=attention_mask,
                 null_attention_mask=null_attention_mask,
+                batch=batch,
             )
             
     if tp_mesh:

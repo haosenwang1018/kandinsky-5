@@ -9,7 +9,8 @@ except:
     flash_attention_2 = None
 
 try:
-    from flash_attn_interface import flash_attn_func as flash_attention_3
+    from flash_attn_interface import flash_attn_varlen_func as flash_attention_3
+    # from flash_attn_interface import flash_attn_func as flash_attention_3
     print("FlashAttention 3 is found")
 except:
     flash_attention_3 = None

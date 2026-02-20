@@ -2,6 +2,7 @@ import argparse
 import time
 import warnings
 import logging
+import gc
 
 import torch
 
@@ -162,6 +163,12 @@ def parse_args():
         default=None,
         help="GPUs num for tensor parallel",
     )
+    parser.add_argument(
+        "--batch",
+        action='store_true',
+        default=False,
+        help="cond + uncond in one step"
+    )
     args = parser.parse_args()
 
     if args.hf_token:
@@ -200,7 +207,6 @@ if __name__ == "__main__":
     device_map = {"dit": "cuda:0", "vae": "cuda:0",
                   "text_embedder": "cuda:0"}
     mode = get_generation_mode(args.config)
-
 
     if mode == "t2i" or mode == "i2i":
         pipe = get_image_pipeline(
@@ -275,6 +281,52 @@ if __name__ == "__main__":
                  scheduler_scale=args.scheduler_scale,
                  expand_prompts=args.expand_prompt,
                  save_path=args.output_filename,
-                 seed=args.seed)
+                 seed=args.seed,
+                 batch=args.batch)
     print(f"TIME ELAPSED: {time.perf_counter() - start_time}")
     print(f"Generated file is saved to {args.output_filename}")
+    print(f"Peak memory allocated: {torch.cuda.max_memory_allocated() / (1024**3):.2f} GB")
+
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    start_time = time.perf_counter()
+    if "t2i" in args.config:
+        x = pipe(args.prompt,
+                 width=args.width,
+                 height=args.height,
+                 num_steps=args.sample_steps,
+                 guidance_weight=args.guidance_weight,
+                 scheduler_scale=args.scheduler_scale,
+                 expand_prompts=args.expand_prompt,
+                 seed=args.seed)
+    elif "i2i" in args.config:
+        x = pipe(args.prompt,
+                 image=args.image,
+                 num_steps=args.sample_steps,
+                 guidance_weight=args.guidance_weight,
+                 scheduler_scale=args.scheduler_scale,
+                 expand_prompts=args.expand_prompt,
+                 seed=args.seed)
+    elif "i2v" in args.config:
+        x = pipe(args.prompt,
+                 image=args.image,
+                 time_length=args.video_duration,
+                 num_steps=args.sample_steps,
+                 guidance_weight=args.guidance_weight,
+                 scheduler_scale=args.scheduler_scale,
+                 expand_prompts=args.expand_prompt,
+                 seed=args.seed)
+    else:
+        x = pipe(args.prompt,
+                 time_length=args.video_duration,
+                 width=args.width,
+                 height=args.height,
+                 num_steps=args.sample_steps,
+                 guidance_weight=args.guidance_weight,
+                 scheduler_scale=args.scheduler_scale,
+                 expand_prompts=args.expand_prompt,
+                 seed=args.seed,
+                 batch=args.batch)
+    print(f"TIME ELAPSED: {time.perf_counter() - start_time}")
+    print(f"Peak memory allocated: {torch.cuda.max_memory_allocated() / (1024**3):.2f} GB")

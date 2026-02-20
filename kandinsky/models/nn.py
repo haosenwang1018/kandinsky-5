@@ -8,20 +8,33 @@ from torch.nn.attention.flex_attention import flex_attention
 from .utils import get_freqs, nablaT_v2
 from .attention import SelfAttentionEngine
 
+
 @torch.compile()
 @torch.autocast(device_type="cuda", dtype=torch.float32)
-def apply_scale_shift_norm(norm, x, scale, shift):
+def apply_scale_shift_norm(norm, x, scale, shift, text_cu_seqlens=None):
+    #print(f'out: {norm(x).shape}, scale: {scale.shape}, shift: {shift.shape}, text_cu_seqlens: {text_cu_seqlens}')
+    if text_cu_seqlens is not None:
+        out = norm(x)
+        out[:, :text_cu_seqlens, :] = out[:, :text_cu_seqlens, :] * (scale[0, :] + 1.0) + shift[0, :]
+        out[:, text_cu_seqlens:, :] = out[:, text_cu_seqlens:, :] * (scale[1, :] + 1.0) + shift[1, :]
+        return out.to(torch.bfloat16)
     return (norm(x) * (scale + 1.0) + shift).to(torch.bfloat16)
 
 @torch.compile()
 @torch.autocast(device_type="cuda", dtype=torch.float32)
-def apply_gate_sum(x, out, gate):
+def apply_gate_sum(x, out, gate, text_cu_seqlens=None):
+    #print(f'x: {x.shape}, gate: {gate.shape}, out: {out.shape}, text_cu_seqlens: {text_cu_seqlens}')
+    if text_cu_seqlens is not None:
+        out[:, :text_cu_seqlens, :] = x[:, :text_cu_seqlens, :] + gate[0, :] * out[:, :text_cu_seqlens, :]
+        out[:, text_cu_seqlens:, :] = x[:, text_cu_seqlens:, :] + gate[1, :] * out[:, text_cu_seqlens:, :]
+        return out.to(torch.bfloat16)
     return (x + gate * out).to(torch.bfloat16)
 
 @torch.compile()
 @torch.autocast(device_type="cuda", enabled=False)
 def apply_rotary(x, rope):
     x_ = x.reshape(*x.shape[:-1], -1, 1, 2).to(torch.float32)
+    #print(f'rope: {rope.shape}, x_: {x_.shape}')
     x_out = (rope * x_).sum(dim=-1)
     return x_out.reshape(*x.shape).to(torch.bfloat16)
 
@@ -117,6 +130,7 @@ class RoPE3D(nn.Module):
     @torch.autocast(device_type="cuda", enabled=False)
     def forward(self, shape, pos, scale_factor=(1.0, 1.0, 1.0)):
         duration, height, width = shape
+        # print(f'shape: {shape}')
         args_t = self.args_0[pos[0]] / scale_factor[0]
         args_h = self.args_1[pos[1]] / scale_factor[1]
         args_w = self.args_2[pos[2]] / scale_factor[2]
@@ -129,10 +143,12 @@ class RoPE3D(nn.Module):
             ],
             dim=-1,
         )
+        # print(f'args: {args.shape}')
         cosine = torch.cos(args)
         sine = torch.sin(args)
         rope = torch.stack([cosine, -sine, sine, cosine], dim=-1)
         rope = rope.view(*rope.shape[:-1], 2, 2)
+        # print(f'rope: {rope.shape}')
         return rope.unsqueeze(-4)
 
 
@@ -188,10 +204,20 @@ class MultiheadSelfAttentionEnc(nn.Module):
         return q, k
 
     @torch.compile()
-    def scaled_dot_product_attention(self, query, key, value, attention_mask=None):
+    def scaled_dot_product_attention(self, query, key, value, attention_mask=None, text_cu_seqlens=None):
         args = {"q": query, "k": key, "v": value}
+        # print(f'selfattention enc -- query: {query.shape}, key: {key.shape}, value: {value.shape}, text_cu_seqlens: {text_cu_seqlens}')
+
         if attention_mask is not None:
             args["attn_mask"] = attention_mask
+        if text_cu_seqlens is not None:
+            args["cu_seqlens_q"] = torch.tensor([0,text_cu_seqlens,query.shape[1]]).to(device=query.device, dtype=torch.int32)
+            args["cu_seqlens_k"] = torch.tensor([0,text_cu_seqlens,query.shape[1]]).to(device=key.device, dtype=torch.int32)
+            args["max_seqlen_q"] = text_cu_seqlens
+            args["max_seqlen_k"] = text_cu_seqlens
+            args['q'] = query.squeeze()
+            args['k'] = key.squeeze()
+            args['v'] = value.squeeze()
         out = self.attn_engine.get_attention()(**args)[0].flatten(-2, -1)
         return out
 
@@ -199,14 +225,16 @@ class MultiheadSelfAttentionEnc(nn.Module):
     def out_l(self, x):
         return self.out_layer(x)
 
-    def forward(self, x, rope, attention_mask=None):
+    def forward(self, x, rope, attention_mask=None, text_cu_seqlens=None):
         query, key, value = self.get_qkv(x)
         query, key = self.norm_qk(query, key)
         query = apply_rotary(query, rope).type_as(query)
         key = apply_rotary(key, rope).type_as(key)
-
-        out = self.scaled_dot_product_attention(query, key, value, attention_mask)
+        out = self.scaled_dot_product_attention(query, key, value, attention_mask, text_cu_seqlens)
         out = self.out_l(out)
+
+        if text_cu_seqlens is not None:
+            return out.unsqueeze(0)
         return out
 
 class MultiheadSelfAttentionDec(nn.Module):
@@ -244,11 +272,19 @@ class MultiheadSelfAttentionDec(nn.Module):
         return q, k
 
     @torch.compile()
-    def attention(self, query, key, value):
-        out = self.attn_engine.get_attention()(
-            q=query,
-            k=key,
-            v=value)[0].flatten(-2, -1)
+    def attention(self, query, key, value, visual_cu_seqlens=None):
+        # print(f'selfattention dec -- query: {query.shape}, key: {key.shape}, value: {value.shape}, visual_cu_seqlens: {visual_cu_seqlens}')
+        args = {"q": query, "k": key, "v": value}
+
+        if visual_cu_seqlens is not None:
+            args["cu_seqlens_q"] = torch.tensor([0,visual_cu_seqlens,query.shape[1]]).to(device=query.device, dtype=torch.int32)
+            args["cu_seqlens_k"] = torch.tensor([0,visual_cu_seqlens,query.shape[1]]).to(device=key.device, dtype=torch.int32)
+            args["max_seqlen_q"] = visual_cu_seqlens
+            args["max_seqlen_k"] = visual_cu_seqlens
+            args['q'] = query.squeeze()
+            args['k'] = key.squeeze()
+            args['v'] = value.squeeze()
+        out = self.attn_engine.get_attention()(**args)[0].flatten(-2, -1)
         return out
 
     @torch.compile(mode="max-autotune-no-cudagraphs", dynamic=True)
@@ -279,7 +315,7 @@ class MultiheadSelfAttentionDec(nn.Module):
     def out_l(self, x):
         return self.out_layer(x)
 
-    def forward(self, x, rope, sparse_params=None):
+    def forward(self, x, rope, sparse_params=None, visual_cu_seqlens=None):
         query, key, value = self.get_qkv(x)
         query, key = self.norm_qk(query, key)
 
@@ -289,9 +325,12 @@ class MultiheadSelfAttentionDec(nn.Module):
         if sparse_params is not None:
             out = self.nabla(query, key, value, sparse_params=sparse_params)
         else:
-            out = self.attention(query, key, value)
+            out = self.attention(query, key, value, visual_cu_seqlens=visual_cu_seqlens)
 
         out = self.out_l(out)
+
+        if visual_cu_seqlens is not None:
+            out = out.unsqueeze(0)
         return out
 
 
@@ -334,10 +373,19 @@ class MultiheadCrossAttention(nn.Module):
         return q, k
 
     @torch.compile()
-    def attention(self, query, key, value, attention_mask=None):
+    def attention(self, query, key, value, attention_mask=None, visual_cu_seqlens=None, text_cu_seqlens=None):
         args = {"q": query, "k": key, "v": value}
+        # print(f'crossattention dec -- query: {query.shape}, visual_cu_seqlens: {visual_cu_seqlens}, key: {key.shape}, text_cu_seqlens: {text_cu_seqlens}, value: {value.shape}')
         if attention_mask is not None:
             args["attn_mask"] = attention_mask
+        if visual_cu_seqlens is not None:
+            args["cu_seqlens_q"] = torch.tensor([0,visual_cu_seqlens,query.shape[1]]).to(device=query.device, dtype=torch.int32)
+            args["cu_seqlens_k"] = torch.tensor([0,text_cu_seqlens,key.shape[1]]).to(device=key.device, dtype=torch.int32)
+            args["max_seqlen_q"] = visual_cu_seqlens
+            args["max_seqlen_k"] = text_cu_seqlens
+            args['q'] = query.squeeze()
+            args['k'] = key.squeeze()
+            args['v'] = value.squeeze()
         out = self.attn_engine.get_attention()(**args)[0].flatten(-2, -1)
         return out
 
@@ -345,12 +393,15 @@ class MultiheadCrossAttention(nn.Module):
     def out_l(self, x):
         return self.out_layer(x)
 
-    def forward(self, x, cond, attention_mask=None):
+    def forward(self, x, cond, attention_mask=None, visual_cu_seqlens=None, text_cu_seqlens=None):
         query, key, value = self.get_qkv(x, cond)
         query, key = self.norm_qk(query, key)
 
-        out = self.attention(query, key, value, attention_mask)
+        out = self.attention(query, key, value, attention_mask, visual_cu_seqlens, text_cu_seqlens)
         out = self.out_l(out)
+
+        if visual_cu_seqlens is not None:
+            out = out.unsqueeze(0)
         return out
 
 
@@ -376,13 +427,14 @@ class OutLayer(nn.Module):
             model_dim, math.prod(patch_size) * visual_dim, bias=True
         )
 
-    def forward(self, visual_embed, text_embed, time_embed):
+    def forward(self, visual_embed, text_embed, time_embed, seqlens=None):
         shift, scale = torch.chunk(self.modulation(time_embed), 2, dim=-1)
         visual_embed = apply_scale_shift_norm(
             self.norm,
             visual_embed,
             scale[:, None, None],
             shift[:, None, None],
+            seqlens,
         ).type_as(visual_embed)
         x = self.out_layer(visual_embed)
 

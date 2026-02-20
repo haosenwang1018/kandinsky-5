@@ -129,6 +129,7 @@ class Kandinsky5T2VPipeline:
         expand_prompts: bool = True,
         save_path: str = None,
         progress: bool = True,
+        batch: bool = False, 
     ):
         num_steps = self.num_steps if num_steps is None else num_steps
         guidance_weight = self.guidance_weight if guidance_weight is None else guidance_weight
@@ -185,6 +186,7 @@ class Kandinsky5T2VPipeline:
             progress=progress,
             offload=self.offload,
             tp_mesh=self.device_mesh,
+            batch=batch,
         )
         torch.cuda.empty_cache()
 

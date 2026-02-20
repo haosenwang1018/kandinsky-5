@@ -137,6 +137,12 @@ def get_video_pipeline(
         set_magcache_params(dit, mag_ratios, num_steps, no_cfg)
 
     state_dict = load_file(conf.model.checkpoint_path, device='cpu')
+
+    # upd with dequantized weights
+    dequantized_state_dict = torch.load('/home/jovyan/aigkargapoltseva/kandinsky-5/K5Pro_t2v_5s_sft_nvfp4_dequant.pt')
+    for name in dequantized_state_dict:
+        state_dict[name + '.weight'] = dequantized_state_dict[name]
+
     dit.load_state_dict(state_dict, assign=True)
 
     if not offload and world_size == 1:

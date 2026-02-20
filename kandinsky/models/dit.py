@@ -30,17 +30,21 @@ class TransformerEncoderBlock(nn.Module):
         self.feed_forward_norm = nn.LayerNorm(model_dim, elementwise_affine=False)
         self.feed_forward = FeedForward(model_dim, ff_dim)
 
-    def forward(self, x, time_embed, rope, attention_mask=None):
+    def forward(self, x, time_embed, rope, attention_mask=None, text_cu_seqlens=None, name=None):
         self_attn_params, ff_params = torch.chunk(self.text_modulation(time_embed), 2, dim=-1)
         shift, scale, gate = torch.chunk(self_attn_params, 3, dim=-1)
-        out = apply_scale_shift_norm(self.self_attention_norm, x, scale, shift)
-        out = self.self_attention(out, rope, attention_mask)
-        x = apply_gate_sum(x, out, gate)
+        out = apply_scale_shift_norm(self.self_attention_norm, x, scale, shift, text_cu_seqlens)
+        out = self.self_attention(out, rope, attention_mask, text_cu_seqlens)
+        # torch.save(out, f'/home/jovyan/aigkargapoltseva/kandinsky-5/out/base/out_11_{name}.pt')
+        x = apply_gate_sum(x, out, gate, text_cu_seqlens)
+        # torch.save(x, f'/home/jovyan/aigkargapoltseva/kandinsky-5/out/base/x_1.pt')
 
         shift, scale, gate = torch.chunk(ff_params, 3, dim=-1)
-        out = apply_scale_shift_norm(self.feed_forward_norm, x, scale, shift)
+        out = apply_scale_shift_norm(self.feed_forward_norm, x, scale, shift, text_cu_seqlens)
+        # torch.save(out, f'/home/jovyan/aigkargapoltseva/kandinsky-5/out/base/out_2.pt')
         out = self.feed_forward(out)
-        x = apply_gate_sum(x, out, gate)
+        x = apply_gate_sum(x, out, gate, text_cu_seqlens)
+        # torch.save(x, f'/home/jovyan/aigkargapoltseva/kandinsky-5/out/base/x_2.pt')
         return x
 
 
@@ -58,24 +62,33 @@ class TransformerDecoderBlock(nn.Module):
         self.feed_forward_norm = nn.LayerNorm(model_dim, elementwise_affine=False)
         self.feed_forward = FeedForward(model_dim, ff_dim)
 
-    def forward(self, visual_embed, text_embed, time_embed, rope, sparse_params, attention_mask=None):
+    def forward(
+        self, visual_embed, text_embed, time_embed, rope, sparse_params, 
+        attention_mask=None, visual_cu_seqlens=None, text_cu_seqlens=None,
+    ):
         self_attn_params, cross_attn_params, ff_params = torch.chunk(
             self.visual_modulation(time_embed), 3, dim=-1
         )
         shift, scale, gate = torch.chunk(self_attn_params, 3, dim=-1)
-        visual_out = apply_scale_shift_norm(self.self_attention_norm, visual_embed, scale, shift)
-        visual_out = self.self_attention(visual_out, rope, sparse_params)
-        visual_embed = apply_gate_sum(visual_embed, visual_out, gate)
+        visual_out = apply_scale_shift_norm(
+            self.self_attention_norm, visual_embed, scale, shift, visual_cu_seqlens
+        )
+        visual_out = self.self_attention(visual_out, rope, sparse_params, visual_cu_seqlens)
+        visual_embed = apply_gate_sum(visual_embed, visual_out, gate, visual_cu_seqlens)
 
         shift, scale, gate = torch.chunk(cross_attn_params, 3, dim=-1)
-        visual_out = apply_scale_shift_norm(self.cross_attention_norm, visual_embed, scale, shift)
-        visual_out = self.cross_attention(visual_out, text_embed, attention_mask)
-        visual_embed = apply_gate_sum(visual_embed, visual_out, gate)
+        visual_out = apply_scale_shift_norm(
+            self.cross_attention_norm, visual_embed, scale, shift, visual_cu_seqlens
+        )
+        visual_out = self.cross_attention(visual_out, text_embed, attention_mask, visual_cu_seqlens, text_cu_seqlens)
+        visual_embed = apply_gate_sum(visual_embed, visual_out, gate, visual_cu_seqlens)
 
         shift, scale, gate = torch.chunk(ff_params, 3, dim=-1)
-        visual_out = apply_scale_shift_norm(self.feed_forward_norm, visual_embed, scale, shift)
+        visual_out = apply_scale_shift_norm(
+            self.feed_forward_norm, visual_embed, scale, shift, visual_cu_seqlens
+        )
         visual_out = self.feed_forward(visual_out)
-        visual_embed = apply_gate_sum(visual_embed, visual_out, gate)
+        visual_embed = apply_gate_sum(visual_embed, visual_out, gate, visual_cu_seqlens)
         return visual_embed
 
 
@@ -132,8 +145,9 @@ class DiffusionTransformer3D(nn.Module):
         self.out_layer = OutLayer(model_dim, time_dim, out_visual_dim, patch_size)
 
     #@torch.compile()
-    def before_text_transformer_blocks(self, text_embed, time, pooled_text_embed, x,
-                                       text_rope_pos):
+    def before_text_transformer_blocks(
+        self, text_embed, time, pooled_text_embed, x, text_rope_pos, 
+    ):
         text_embed = self.text_embeddings(text_embed)
         time_embed = self.time_embeddings(time)
         time_embed = time_embed + self.pooled_text_embeddings(pooled_text_embed)
@@ -142,8 +156,9 @@ class DiffusionTransformer3D(nn.Module):
         return text_embed, time_embed, text_rope, visual_embed
 
     @torch.compile()
-    def before_visual_transformer_blocks(self, visual_embed, visual_rope_pos, scale_factor,
-                                         sparse_params):
+    def before_visual_transformer_blocks(
+        self, visual_embed, visual_rope_pos, scale_factor, sparse_params, 
+    ):
         visual_shape = visual_embed.shape[:-1]
         visual_rope = self.visual_rope_embeddings(visual_shape, visual_rope_pos, scale_factor)
         to_fractal = sparse_params["to_fractal"] if sparse_params is not None else False
@@ -151,9 +166,11 @@ class DiffusionTransformer3D(nn.Module):
                                                     block_mask=to_fractal)
         return visual_embed.unsqueeze(0), visual_shape, to_fractal, visual_rope
 
-    def after_blocks(self, visual_embed, visual_shape, to_fractal, text_embed, time_embed):
+    def after_blocks(
+        self, visual_embed, visual_shape, to_fractal, text_embed, time_embed, duration_cu_seqlens
+    ):
         visual_embed = fractal_unflatten(visual_embed, visual_shape, block_mask=to_fractal)
-        x = self.out_layer(visual_embed, text_embed, time_embed)
+        x = self.out_layer(visual_embed, text_embed, time_embed, duration_cu_seqlens)
         return x
 
     def forward(
@@ -164,24 +181,43 @@ class DiffusionTransformer3D(nn.Module):
         time,
         visual_rope_pos,
         text_rope_pos,
+        text_cu_seqlens=None,
+        visual_cu_seqlens=None,
+        duration_cu_seqlens=None,
         scale_factor=(1.0, 1.0, 1.0),
         sparse_params=None,
-        attention_mask=None
+        attention_mask=None,
+        name=None,
     ):
         text_embed, time_embed, text_rope, visual_embed = self.before_text_transformer_blocks(
-            text_embed, time, pooled_text_embed, x, text_rope_pos)
+            text_embed, time, pooled_text_embed, x, text_rope_pos,
+        )
 
-        for text_transformer_block in self.text_transformer_blocks:
-            text_embed = text_transformer_block(text_embed, time_embed, text_rope, attention_mask)
+        for i, text_transformer_block in enumerate(self.text_transformer_blocks):
+            text_embed = text_transformer_block(
+                text_embed, time_embed, text_rope, attention_mask, text_cu_seqlens, name
+            )
+            # return 0
+            #torch.save(text_embed, f'/home/jovyan/aigkargapoltseva/kandinsky-5/out/base/text_embed_{i}_{name}.pt')
 
         visual_embed, visual_shape, to_fractal, visual_rope = self.before_visual_transformer_blocks(
             visual_embed, visual_rope_pos, scale_factor, sparse_params)
 
-        for visual_transformer_block in self.visual_transformer_blocks:
-            visual_embed = visual_transformer_block(visual_embed, text_embed, time_embed,
-                                                    visual_rope, sparse_params, attention_mask)
+        if visual_cu_seqlens is not None:
+            visual_embed = torch.cat([visual_embed, visual_embed], dim=1)
+            visual_rope = torch.cat([visual_rope, visual_rope], dim=0)
+            visual_shape = torch.Size([visual_shape[0] * 2, visual_shape[1], visual_shape[2]])
 
-        x = self.after_blocks(visual_embed, visual_shape, to_fractal, text_embed, time_embed)
+        for i, visual_transformer_block in enumerate(self.visual_transformer_blocks):
+            visual_embed = visual_transformer_block(
+                visual_embed, text_embed, time_embed, visual_rope, sparse_params, 
+                attention_mask, visual_cu_seqlens, text_cu_seqlens,
+            )
+            #torch.save(visual_embed, f'/home/jovyan/aigkargapoltseva/kandinsky-5/out/base/visual_embed_{i}_{name}.pt')
+
+        x = self.after_blocks(
+            visual_embed, visual_shape, to_fractal, text_embed, time_embed, duration_cu_seqlens
+        )
         return x
 
 

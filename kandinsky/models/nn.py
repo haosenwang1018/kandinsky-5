@@ -12,7 +12,6 @@ from .attention import SelfAttentionEngine
 @torch.compile()
 @torch.autocast(device_type="cuda", dtype=torch.float32)
 def apply_scale_shift_norm(norm, x, scale, shift, text_cu_seqlens=None):
-    #print(f'out: {norm(x).shape}, scale: {scale.shape}, shift: {shift.shape}, text_cu_seqlens: {text_cu_seqlens}')
     if text_cu_seqlens is not None:
         out = norm(x)
         out[:, :text_cu_seqlens, :] = out[:, :text_cu_seqlens, :] * (scale[0, :] + 1.0) + shift[0, :]
@@ -23,7 +22,6 @@ def apply_scale_shift_norm(norm, x, scale, shift, text_cu_seqlens=None):
 @torch.compile()
 @torch.autocast(device_type="cuda", dtype=torch.float32)
 def apply_gate_sum(x, out, gate, text_cu_seqlens=None):
-    #print(f'x: {x.shape}, gate: {gate.shape}, out: {out.shape}, text_cu_seqlens: {text_cu_seqlens}')
     if text_cu_seqlens is not None:
         out[:, :text_cu_seqlens, :] = x[:, :text_cu_seqlens, :] + gate[0, :] * out[:, :text_cu_seqlens, :]
         out[:, text_cu_seqlens:, :] = x[:, text_cu_seqlens:, :] + gate[1, :] * out[:, text_cu_seqlens:, :]
@@ -34,7 +32,6 @@ def apply_gate_sum(x, out, gate, text_cu_seqlens=None):
 @torch.autocast(device_type="cuda", enabled=False)
 def apply_rotary(x, rope):
     x_ = x.reshape(*x.shape[:-1], -1, 1, 2).to(torch.float32)
-    #print(f'rope: {rope.shape}, x_: {x_.shape}')
     x_out = (rope * x_).sum(dim=-1)
     return x_out.reshape(*x.shape).to(torch.bfloat16)
 
@@ -130,7 +127,6 @@ class RoPE3D(nn.Module):
     @torch.autocast(device_type="cuda", enabled=False)
     def forward(self, shape, pos, scale_factor=(1.0, 1.0, 1.0)):
         duration, height, width = shape
-        # print(f'shape: {shape}')
         args_t = self.args_0[pos[0]] / scale_factor[0]
         args_h = self.args_1[pos[1]] / scale_factor[1]
         args_w = self.args_2[pos[2]] / scale_factor[2]
@@ -143,12 +139,11 @@ class RoPE3D(nn.Module):
             ],
             dim=-1,
         )
-        # print(f'args: {args.shape}')
+
         cosine = torch.cos(args)
         sine = torch.sin(args)
         rope = torch.stack([cosine, -sine, sine, cosine], dim=-1)
         rope = rope.view(*rope.shape[:-1], 2, 2)
-        # print(f'rope: {rope.shape}')
         return rope.unsqueeze(-4)
 
 
@@ -206,7 +201,6 @@ class MultiheadSelfAttentionEnc(nn.Module):
     @torch.compile()
     def scaled_dot_product_attention(self, query, key, value, attention_mask=None, text_cu_seqlens=None):
         args = {"q": query, "k": key, "v": value}
-        # print(f'selfattention enc -- query: {query.shape}, key: {key.shape}, value: {value.shape}, text_cu_seqlens: {text_cu_seqlens}')
 
         if attention_mask is not None:
             args["attn_mask"] = attention_mask
@@ -273,7 +267,6 @@ class MultiheadSelfAttentionDec(nn.Module):
 
     @torch.compile()
     def attention(self, query, key, value, visual_cu_seqlens=None):
-        # print(f'selfattention dec -- query: {query.shape}, key: {key.shape}, value: {value.shape}, visual_cu_seqlens: {visual_cu_seqlens}')
         args = {"q": query, "k": key, "v": value}
 
         if visual_cu_seqlens is not None:
@@ -375,7 +368,7 @@ class MultiheadCrossAttention(nn.Module):
     @torch.compile()
     def attention(self, query, key, value, attention_mask=None, visual_cu_seqlens=None, text_cu_seqlens=None):
         args = {"q": query, "k": key, "v": value}
-        # print(f'crossattention dec -- query: {query.shape}, visual_cu_seqlens: {visual_cu_seqlens}, key: {key.shape}, text_cu_seqlens: {text_cu_seqlens}, value: {value.shape}')
+
         if attention_mask is not None:
             args["attn_mask"] = attention_mask
         if visual_cu_seqlens is not None:

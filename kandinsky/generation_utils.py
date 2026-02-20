@@ -105,7 +105,6 @@ def get_velocity(
             scale_factor=conf.metrics.scale_factor,
             sparse_params=sparse_params,
             attention_mask=attention_mask,
-            name='cond',
         )
         if abs(guidance_weight - 1.0) > 1e-6:
             uncond_pred_velocity = dit(
@@ -118,7 +117,6 @@ def get_velocity(
                 scale_factor=conf.metrics.scale_factor,
                 sparse_params=sparse_params,
                 attention_mask=null_attention_mask,
-                name='uncond',
             )
             pred_velocity = uncond_pred_velocity + guidance_weight * (
                 pred_velocity - uncond_pred_velocity
